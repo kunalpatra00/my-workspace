@@ -1,0 +1,173 @@
+name: DevSecOps Security Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - uat
+      - development
+      - developmet
+  pull_request:
+    branches:
+      - main
+      - uat
+      - development
+      - developmet
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devsecops-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: CodeQL source analysis
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: csharp
+          queries: security-extended
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build application for CodeQL
+        run: dotnet build dataarchaive/dataarchaive.csproj --configuration Release
+
+      - name: Analyze with CodeQL
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:csharp"
+
+  gitleaks:
+    name: Gitleaks secret detection
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout full Git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan repository history for secrets
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_SUMMARY: "true"
+
+  trivy-filesystem:
+    name: Trivy filesystem and configuration scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Scan repository
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-filesystem.sarif
+          exit-code: "1"
+
+      - name: Upload filesystem findings to GitHub Security
+        if: always() && hashFiles('trivy-filesystem.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-filesystem.sarif
+          category: trivy-filesystem
+
+  dotnet-audit:
+    name: NuGet vulnerability audit and build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore with NuGet security auditing
+        run: >-
+          dotnet restore dataarchaive/dataarchaive.csproj
+          -p:NuGetAudit=true
+          -p:NuGetAuditLevel=high
+          -p:NuGetAuditMode=all
+          -p:WarningsAsErrors=NU1903,NU1904
+
+      - name: Report vulnerable direct and transitive packages
+        run: dotnet list dataarchaive/dataarchaive.csproj package --vulnerable --include-transitive
+
+      - name: Build application
+        run: dotnet build dataarchaive/dataarchaive.csproj --configuration Release --no-restore
+
+      - name: Run available .NET tests
+        shell: bash
+        run: |
+          mapfile -t test_projects < <(find . -type f -name '*Tests.csproj' -o -name '*Test.csproj' | sort)
+          if [ "${#test_projects[@]}" -eq 0 ]; then
+            echo "No .NET test project found; test execution skipped."
+          else
+            for project in "${test_projects[@]}"; do
+              dotnet test "$project" --configuration Release
+            done
+          fi
+
+  docker-build-and-scan:
+    name: Build and scan container image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build --file dataarchaive/Dockerfile --tag my-workspace:${{ github.sha }} .
+
+      - name: Scan Docker image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: image
+          image-ref: my-workspace:${{ github.sha }}
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-image.sarif
+          exit-code: "1"
+
+      - name: Upload container findings to GitHub Security
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-container
